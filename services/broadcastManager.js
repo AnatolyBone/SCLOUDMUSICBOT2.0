@@ -65,7 +65,7 @@ async function sendToUser(bot, task, user, retryCount = 0) {
       for (const row of keyboard) {
         const processedRow = [];
         for (const button of row) {
-          if (button.url) {
+          if (button.url && !/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)(?:[/?#]|$)/i.test(button.url)) {
             const isTest = !task.id || task.isTest;
             const token = isTest 
               ? createRedirectToken(0, user.id, buttonCount, button.url)
