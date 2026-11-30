@@ -9,6 +9,7 @@ import { getDownloadCorrelationId, logDownloadFlow } from './downloadFlowService
 import { getUserLanguage } from './i18nService.js';
 import { buildLimitUpsell } from './limitUpsellService.js';
 import { hasSpotifyUnlimitedAccess, getSpotifyQualityForUser } from './spotifyPolicy.js';
+import { getSpotifyPlaylistTracks, getSpotifyErrorMessage } from './spotifyApiCompat.js';
 
 function getLimitUpsell(user) {
   return buildLimitUpsell({
@@ -60,17 +61,33 @@ async function getSpotifyToken() {
   return spotifyToken;
 }
 
-async function spotifyApi(endpoint) {
+async function spotifyApi(endpoint, retryAuth = true) {
   const token = await getSpotifyToken();
-  
   const response = await fetch(`https://api.spotify.com/v1${endpoint}`, {
     headers: { 'Authorization': `Bearer ${token}` }
   });
-  
-  if (!response.ok) {
-    throw new Error(`Spotify API error: ${response.status}`);
+
+  // Refresh a revoked/expired token once; avoid retry loops.
+  if (response.status === 401 && retryAuth) {
+    spotifyToken = null;
+    tokenExpiry = 0;
+    return spotifyApi(endpoint, false);
   }
-  
+
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    const reason = payload?.reason || payload?.error?.reason || null;
+    const err = new Error(`Spotify API error: ${response.status}${reason ? ` (${reason})` : ''}`);
+    err.status = response.status;
+    err.reason = reason;
+    err.retryAfter = response.headers.get('retry-after');
+    console.error('[Spotify] API request failed', {
+      endpoint: endpoint.split('?')[0],
+      status: err.status, reason: err.reason, retryAfter: err.retryAfter
+    });
+    throw err;
+  }
+
   return response.json();
 }
 
@@ -139,30 +156,24 @@ async function getSpotifyTrackInfo(url) {
       };
       
     } else if (parsed.type === 'playlist') {
-      const playlist = await spotifyApi(`/playlists/${parsed.id}?fields=name,description,images,tracks.items(track(id,name,artists,duration_ms,album(images),external_urls,external_ids))`);
+      // Spotify renamed playlist.tracks/items(track) to playlist.items/items(item) in 2026.
+      // Avoid legacy field filters that can hide the new structure entirely.
+      const playlist = await spotifyApi(`/playlists/${parsed.id}`);
+      const tracks = getSpotifyPlaylistTracks(playlist, url);
+      if (tracks === null) {
+        throw new Error('SPOTIFY_PLAYLIST_ITEMS_UNAVAILABLE');
+      }
       return {
         type: 'playlist',
         title: playlist.name,
         thumbnail: playlist.images?.[0]?.url,
-        tracks: playlist.tracks.items
-          .filter(item => item.track)
-          .map((item, idx) => ({
-            index: idx,
-            title: item.track.name,
-            artist: item.track.artists.map(a => a.name).join(', '),
-            duration: Math.round(item.track.duration_ms / 1000),
-            thumbnail: item.track.album?.images?.[0]?.url,
-            searchQuery: `${item.track.artists[0]?.name} - ${item.track.name}`,
-            originalUrl: item.track.external_urls?.spotify || url,
-            spotifyTrackId: item.track.id,
-            isrc: item.track.external_ids?.isrc || null
-          }))
+        tracks
       };
     }
     
   } catch (e) {
-    console.error('[Spotify] API error:', e.message);
-    return null;
+    console.error('[Spotify] Metadata error:', e.message);
+    throw e;
   }
   
   return null;
@@ -466,7 +477,7 @@ export async function handleSpotifyUrl(ctx, url) {
         correlation_id: correlationId, is_playlist: false
       }, ctx);
     } catch (_analyticsError) {}
-    const errorMsg = '❌ Ошибка при обработке Spotify ссылки.';
+    const errorMsg = getSpotifyErrorMessage(error);
     if (statusMessage) {
       await ctx.telegram.editMessageText(ctx.chat.id, statusMessage.message_id, undefined, errorMsg).catch(() => {});
     } else {
